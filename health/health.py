@@ -1,31 +1,77 @@
-from time import sleep
+import http.client
+import socket
+import threading
+import time
 from threading import Thread
 from typing import List
-from config.config import config
-import requests
+
+from backend.BackendServer import shutdown_socket
 
 
-def get_server_heart_beat(server) -> bool:
+def get_server_heart_beat(server, settings):
+    """TCP connect success, or HTTP(S) status 200; response bodies are ignored."""
+    deadline = time.monotonic() + settings["health_check_timeout"]
+    conn = None
+    timer = None
     try:
-        resp = requests.get(f"http://{server.host}:{server.port}/{config.get('health_endpoint','health')}")
-        return resp.text == "up"
-    except Exception as err:
-        print(f"Server {server.id} id down !!!")
-        print(f"Error: {err}")
+        if settings["health_check_type"] == "tcp":
+            with socket.create_connection(
+                (server.host, server.port), timeout=settings["health_check_timeout"]
+            ):
+                return time.monotonic() < deadline
+
+        connection = (
+            http.client.HTTPSConnection
+            if settings["health_check_type"] == "https"
+            else http.client.HTTPConnection
+        )
+        # HTTPSConnection verifies certificate trust and hostname by default.
+        conn = connection(
+            server.host, server.port, timeout=settings["health_check_timeout"]
+        )
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        conn.timeout = remaining
+        conn.connect()
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        conn.sock.settimeout(remaining)
+        # A per-read timeout alone can be defeated by trickling header bytes.
+        watchdog = threading.Timer(remaining, shutdown_socket, args=(conn.sock,))
+        watchdog.name = f"lb-health-deadline-{server.id}"
+        watchdog.daemon = True
+        watchdog.start()
+        timer = watchdog
+        endpoint = "/" + settings["health_endpoint"].lstrip("/")
+        conn.request("GET", endpoint, headers={"Connection": "close"})
+        with conn.getresponse() as response:
+            return response.status == 200 and time.monotonic() < deadline
+    except (OSError, http.client.HTTPException, ValueError):
         return False
+    finally:
+        if timer is not None:
+            timer.cancel()
+            timer.join()
+        if conn is not None:
+            conn.close()
 
 
-def update_heartbeat(server, delay) -> None:
-    while True:
-        server_heart_beat = get_server_heart_beat(server)
-        server.update_health_status(server_heart_beat)
-        sleep(delay)
+def update_heartbeat(server, settings, stop):
+    while not stop.wait(settings["health_check_delay"]):
+        server.update_health_status(get_server_heart_beat(server, settings))
 
 
-def check_health(servers) -> List[Thread]:
+def check_health(servers, settings, stop) -> List[Thread]:
     threads = []
-    for s in servers:
-        t = Thread(target=update_heartbeat, args=(s, config.get("health_check_delay", 2)))
-        threads.append(t)
-        t.start()
+    for server in servers:
+        thread = threading.Thread(
+            target=update_heartbeat,
+            args=(server, settings, stop),
+            name=f"lb-health-{server.id}",
+            daemon=True,
+        )
+        thread.start()
+        threads.append(thread)
     return threads
