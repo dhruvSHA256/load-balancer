@@ -1,14 +1,15 @@
-import threading
-import time
-import socket
+import asyncio
+import logging
+
+LOG = logging.getLogger(__name__)
 
 
-def shutdown_socket(sock, how=socket.SHUT_RDWR):
-    if sock is not None:
-        try:
-            sock.shutdown(how)
-        except OSError:
-            pass
+async def close_writer(writer):
+    writer.close()
+    try:
+        await asyncio.wait_for(writer.wait_closed(), 0.5)
+    except (OSError, asyncio.TimeoutError):
+        writer.transport.abort()
 
 
 class BackendServer:
@@ -17,137 +18,93 @@ class BackendServer:
         self.host = host
         self.port = port
         self.is_alive = False
-        self.lock = threading.Lock()
-        self.num_connections = self.total_connections = 0
-        self.connect_failures = self.stream_failures = 0
-        self.bytes_up = self.bytes_down = 0
-
-    def connect(self, timeout=2):
-        backend_conn = socket.create_connection((self.host, self.port), timeout=timeout)
-        backend_conn.settimeout(None)
-        return backend_conn
+        self.num_connections = 0
+        self.total_connections = 0
+        self.connect_failures = 0
+        self.stream_failures = 0
+        self.bytes_up = 0
+        self.bytes_down = 0
 
     def update_health_status(self, is_alive):
-        with self.lock:
-            self.is_alive = bool(is_alive)
+        if self.is_alive != is_alive:
+            LOG.info("backend=%s healthy=%s", self.id, is_alive)
+        self.is_alive = is_alive
 
-    def status(self):
-        with self.lock:
-            return self.is_alive, self.num_connections
+    async def connect(self, timeout=2):
+        return await asyncio.wait_for(
+            asyncio.open_connection(self.host, self.port),
+            timeout=timeout,
+        )
 
-    def release(self):
-        with self.lock:
-            if self.num_connections <= 0:
-                raise RuntimeError("session reservation released twice")
-            self.num_connections -= 1
-
-    def count(self, name, amount=1):
-        with self.lock:
-            setattr(self, name, getattr(self, name) + amount)
-
-    # client_conn -> lb <- backend_conn
-    def reverse_proxy(
-        self, client_conn, connection_timeout=2, idle_timeout=60, stop=None
+    async def reverse_proxy(
+        self, client_reader, client_writer, connect_timeout=2, idle_timeout=60
     ):
-        backend_conn = None
-        pumps = []
-        abort = threading.Event()
-        changed = threading.Condition()
-        last_activity = time.monotonic()
-        completed = 0
-        failed = False
+        backend_writer = None
+        tasks = []
+        loop = asyncio.get_running_loop()
+        last_activity = loop.time()
 
-        def fail():
-            nonlocal failed
-            with changed:
-                failed = True
-                abort.set()
-                changed.notify_all()
-            shutdown_socket(client_conn)
-            shutdown_socket(backend_conn)
-
-        def update_last_activity():
+        async def pump(reader, writer, direction):
             nonlocal last_activity
-            with changed:
-                last_activity = time.monotonic()
-                changed.notify_all()
+            while True:
+                data = await reader.read(65536)
+                if not data:
+                    writer.write_eof()
+                    await writer.drain()
+                    return
+                last_activity = loop.time()
+                writer.write(data)
+                await writer.drain()
+                last_activity = loop.time()
+                if direction == "up":
+                    self.bytes_up += len(data)
+                else:
+                    self.bytes_down += len(data)
 
-        def forward_request(source, destination, direction):
-            nonlocal completed
-            try:
-                while not abort.is_set():
-                    data = source.recv(65536)
-                    if not data:
-                        destination.shutdown(socket.SHUT_WR)
-                        return
-                    update_last_activity()
-                    destination.sendall(data)
-                    update_last_activity()
-                    self.count(
-                        "bytes_up" if direction == "up" else "bytes_down", len(data)
-                    )
-            except OSError:
-                if not abort.is_set():
-                    fail()
-            finally:
-                with changed:
-                    completed += 1
-                    changed.notify_all()
+        async def watch_idle():
+            while True:
+                remaining = idle_timeout - (loop.time() - last_activity)
+                if remaining <= 0:
+                    raise asyncio.TimeoutError("session idle deadline exceeded")
+                await asyncio.sleep(remaining)
 
         try:
             try:
-                backend_conn = self.connect(connection_timeout)
-            except OSError:
-                self.count("connect_failures")
+                backend_reader, backend_writer = await self.connect(connect_timeout)
+            except (OSError, asyncio.TimeoutError):
+                self.connect_failures += 1
                 self.update_health_status(False)
+                LOG.debug("backend=%s connect failed", self.id, exc_info=True)
                 return
-            if stop is not None and stop.is_set():
-                return
-            update_last_activity()
-            up_thread = threading.Thread(
-                target=forward_request,
-                args=(client_conn, backend_conn, "up"),
-                name="lb-pump-up",
-                daemon=True,
-            )
-            up_thread.start()
-            pumps.append(up_thread)
-            down_thread = threading.Thread(
-                target=forward_request,
-                args=(backend_conn, client_conn, "down"),
-                name="lb-pump-down",
-                daemon=True,
-            )
-            down_thread.start()
-            pumps.append(down_thread)
-            while True:
-                expired = False
-                with changed:
-                    if completed == 2 or abort.is_set():
-                        break
-                    if stop is not None and stop.is_set():
-                        break
-                    remaining = (
-                        idle_timeout - (time.monotonic() - last_activity)
-                        if idle_timeout
-                        else 0.1
-                    )
-                    if remaining <= 0:
-                        expired = True
-                    else:
-                        changed.wait(min(0.1, remaining))
-                if expired:
-                    fail()
-                    break
-
+            last_activity = loop.time()
+            tasks = [
+                asyncio.create_task(pump(client_reader, backend_writer, "up")),
+                asyncio.create_task(pump(backend_reader, client_writer, "down")),
+            ]
+            if idle_timeout:
+                tasks.append(asyncio.create_task(watch_idle()))
+            pending_pumps = set(tasks[:2])
+            while pending_pumps:
+                done, _ = await asyncio.wait(
+                    pending_pumps | set(tasks[2:]), return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    task.result()
+                pending_pumps.difference_update(done)
+        except (OSError, asyncio.TimeoutError):
+            self.stream_failures += 1
+            LOG.debug("backend=%s stream error/deadline", self.id, exc_info=True)
         finally:
-            abort.set()
-            shutdown_socket(client_conn)
-            shutdown_socket(backend_conn)
-            for thread in pumps:
-                thread.join()
-            client_conn.close()
-            if backend_conn is not None:
-                backend_conn.close()
-            if failed:
-                self.count("stream_failures")
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            client_writer.close()
+            if backend_writer is not None:
+                backend_writer.close()
+            await asyncio.gather(
+                *(
+                    close_writer(w)
+                    for w in (client_writer, backend_writer)
+                    if w is not None
+                )
+            )

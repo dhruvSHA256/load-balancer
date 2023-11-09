@@ -1,77 +1,40 @@
-import http.client
-import socket
-import threading
-import time
-from threading import Thread
-from typing import List
+import asyncio
+import ssl
 
-from backend.BackendServer import shutdown_socket
+from backend.BackendServer import close_writer
 
 
-def get_server_heart_beat(server, settings):
-    """TCP connect success, or HTTP(S) status 200; response bodies are ignored."""
-    deadline = time.monotonic() + settings["health_check_timeout"]
-    conn = None
-    timer = None
+async def get_server_heart_beat(server, settings):
+    async def probe():
+        context = ssl.create_default_context() if settings['health_check_type'] == 'https' else None
+        reader, writer = await asyncio.open_connection(server.host, server.port, ssl=context, limit=8192)
+        try:
+            if settings['health_check_type'] == 'tcp':
+                return True
+            host = f'[{server.host}]' if ':' in server.host else server.host
+            endpoint = '/' + settings['health_endpoint'].lstrip('/')
+            writer.write(f'GET {endpoint} HTTP/1.1\r\nHost: {host}:{server.port}\r\nConnection: close\r\n\r\n'.encode())
+            await writer.drain()
+            header = await reader.readuntil(b'\r\n\r\n')
+            status = header.split(b'\r\n', 1)[0].split()
+            return len(status) >= 2 and status[0].startswith(b'HTTP/1.') and status[1] == b'200'
+        finally:
+            await close_writer(writer)
+
     try:
-        if settings["health_check_type"] == "tcp":
-            with socket.create_connection(
-                (server.host, server.port), timeout=settings["health_check_timeout"]
-            ):
-                return time.monotonic() < deadline
-
-        connection = (
-            http.client.HTTPSConnection
-            if settings["health_check_type"] == "https"
-            else http.client.HTTPConnection
-        )
-        # HTTPSConnection verifies certificate trust and hostname by default.
-        conn = connection(
-            server.host, server.port, timeout=settings["health_check_timeout"]
-        )
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        conn.timeout = remaining
-        conn.connect()
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        conn.sock.settimeout(remaining)
-        # A per-read timeout alone can be defeated by trickling header bytes.
-        watchdog = threading.Timer(remaining, shutdown_socket, args=(conn.sock,))
-        watchdog.name = f"lb-health-deadline-{server.id}"
-        watchdog.daemon = True
-        watchdog.start()
-        timer = watchdog
-        endpoint = "/" + settings["health_endpoint"].lstrip("/")
-        conn.request("GET", endpoint, headers={"Connection": "close"})
-        with conn.getresponse() as response:
-            return response.status == 200 and time.monotonic() < deadline
-    except (OSError, http.client.HTTPException, ValueError):
+        return await asyncio.wait_for(probe(), settings['health_check_timeout'])
+    except (OSError, ValueError, asyncio.TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError):
         return False
-    finally:
-        if timer is not None:
-            timer.cancel()
-            timer.join()
-        if conn is not None:
-            conn.close()
 
 
-def update_heartbeat(server, settings, stop):
-    while not stop.wait(settings["health_check_delay"]):
-        server.update_health_status(get_server_heart_beat(server, settings))
+async def update_heartbeat(server, settings, stop):
+    while not stop.is_set():
+        server.update_health_status(await get_server_heart_beat(server, settings))
+        try:
+            await asyncio.wait_for(stop.wait(), settings['health_check_delay'])
+        except asyncio.TimeoutError:
+            pass
 
 
-def check_health(servers, settings, stop) -> List[Thread]:
-    threads = []
-    for server in servers:
-        thread = threading.Thread(
-            target=update_heartbeat,
-            args=(server, settings, stop),
-            name=f"lb-health-{server.id}",
-            daemon=True,
-        )
-        thread.start()
-        threads.append(thread)
-    return threads
+def check_health(servers, settings, stop):
+    return [asyncio.create_task(update_heartbeat(server, settings, stop)) for server in servers]

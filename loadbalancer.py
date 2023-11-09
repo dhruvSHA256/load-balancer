@@ -1,18 +1,15 @@
-import socket
+import argparse
+import asyncio
+import json
 import logging
-from threading import Thread
-from typing import Dict, List, Tuple
-from backend.BackendServer import BackendServer, shutdown_socket
-from algo import Algo, select_server
+import signal
+
+from algo import select_server
 from algo.roundrobin import RoundRobin
 from algo.leastconnection import LeastConnection
-from health.health import check_health, get_server_heart_beat
-import threading
-import argparse
-import signal
-import time
-import json
+from backend.BackendServer import BackendServer
 from config.config import CONFIG_FILE, load_config, validate_config
+from health.health import check_health, get_server_heart_beat
 
 LOG = logging.getLogger(__name__)
 
@@ -27,172 +24,149 @@ class LoadBalancer:
         self.algo = (
             RoundRobin() if self.settings["algo"] == "RoundRobin" else LeastConnection()
         )
-        self.stop = threading.Event()
-        self.cancel_sessions = threading.Event()
-        self.sessions = {}  # Only live session threads and their client sockets.
-        self.sessions_lock = threading.Lock()
-        self.close_lock = threading.Lock()
-        self.health_threads = []
+        self.sessions = set()
+        self.health_tasks = []
+        self.stop = asyncio.Event()
         self.listener = None
         self.rejected_connections = 0
 
-    def start(self):
-        listener = socket.socket(
-            socket.AF_INET6 if ":" in self.settings["host"] else socket.AF_INET
+    async def start(self):
+        self.listener = await asyncio.start_server(
+            self.accept,
+            self.settings["host"],
+            self.settings["port"],
+            backlog=self.settings["backlog"],
+            start_serving=False,
         )
-        self.listener = listener
         try:
-            listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            listener.bind((self.settings["host"], self.settings["port"]))
-            listener.listen(self.settings["backlog"])
-            listener.settimeout(0.1)
-            for server in self.servers:
-                server.update_health_status(
-                    get_server_heart_beat(server, self.settings)
-                )
-            self.health_threads = check_health(self.servers, self.settings, self.stop)
-        except BaseException:
-            self.close()
-            raise
-        return self
-
-    def accept(self, client):
-        with self.sessions_lock:
-            if (
-                self.stop.is_set()
-                or len(self.sessions) >= self.settings["max_connections"]
-            ):
-                self.rejected_connections += 1
-                client.close()
-                return
-            backend = select_server(self.algo, self.servers)
-            if backend is None:
-                self.rejected_connections += 1
-                client.close()
-                return
-            thread = threading.Thread(
-                target=self._session,
-                args=(backend, client),
-                name="lb-session",
-                daemon=True,
+            statuses = await asyncio.gather(
+                *(get_server_heart_beat(s, self.settings) for s in self.servers)
             )
-            self.sessions[thread] = client
-            try:
-                thread.start()
-            except BaseException:
-                del self.sessions[thread]
-                backend.release()
-                client.close()
-                raise
+            for server, status in zip(self.servers, statuses):
+                server.update_health_status(status)
+            self.health_tasks = check_health(self.servers, self.settings, self.stop)
+            await self.listener.start_serving()
+        except BaseException:
+            await self.close()
+            raise
+        LOG.info(
+            "listening=%s algorithm=%s max_connections=%s",
+            self.listener.sockets[0].getsockname(),
+            self.settings["algo"],
+            self.settings["max_connections"],
+        )
 
-    def _session(self, backend, client):
-        try:
+    def accept(self, reader, writer):
+        if self.stop.is_set() or len(self.sessions) >= self.settings["max_connections"]:
+            self.rejected_connections += 1
+            writer.close()
+            return
+        backend = select_server(self.algo, self.servers)
+        if backend is None:
+            self.rejected_connections += 1
+            writer.close()
+            return
+        task = asyncio.create_task(
             backend.reverse_proxy(
-                client,
+                reader,
+                writer,
                 self.settings["connect_timeout"],
                 self.settings["idle_timeout"],
-                self.cancel_sessions,
             )
-        except Exception:
-            LOG.exception("unexpected session failure")
-        finally:
-            client.close()
-            backend.release()
-            with self.sessions_lock:
-                self.sessions.pop(threading.current_thread(), None)
+        )
+        self.sessions.add(task)
+        task.add_done_callback(
+            lambda completed: self.session_done(completed, backend, writer)
+        )
 
-    def serve_forever(self):
-        try:
-            if self.listener is None:
-                self.start()
-            while not self.stop.is_set():
-                try:
-                    client, _ = self.listener.accept()
-                except socket.timeout:
-                    continue
-                except OSError:
-                    if self.stop.is_set():
-                        break
-                    raise
-                self.accept(client)
-        finally:
-            self.close()
-
-    def close(self):
-        with self.close_lock:
-            self.stop.set()
-            if self.listener is not None:
-                self.listener.close()
-            with self.sessions_lock:
-                sessions = list(self.sessions.items())
-            deadline = time.monotonic() + self.settings["shutdown_timeout"]
-            for thread, _ in sessions:
-                thread.join(max(0, deadline - time.monotonic()))
-            self.cancel_sessions.set()
-            for thread, client in sessions:
-                if thread.is_alive():
-                    shutdown_socket(client)
-            cleanup_deadline = (
-                time.monotonic() + self.settings["health_check_timeout"] + 0.5
+    def session_done(self, task, backend, writer):
+        self.sessions.discard(task)
+        backend.num_connections -= 1
+        writer.close()  # Also handles a task cancelled before its first instruction.
+        if not task.cancelled() and task.exception() is not None:
+            error = task.exception()
+            LOG.error(
+                "unexpected proxy session error",
+                exc_info=(type(error), error, error.__traceback__),
             )
-            for thread in [*(t for t, _ in sessions), *self.health_threads]:
-                thread.join(max(0, cleanup_deadline - time.monotonic()))
-            LOG.info("shutdown metrics=%s", json.dumps(self.metrics()))
+
+    async def close(self):
+        self.stop.set()
+        if self.listener is not None:
+            self.listener.close()
+        for task in self.health_tasks:
+            task.cancel()
+        await asyncio.gather(*self.health_tasks, return_exceptions=True)
+        self.health_tasks.clear()
+        if self.sessions:
+            _, pending = await asyncio.wait(
+                self.sessions, timeout=self.settings["shutdown_timeout"]
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        if self.listener is not None:
+            await self.listener.wait_closed()
+        LOG.info("shutdown metrics=%s", json.dumps(self.metrics()))
 
     def metrics(self):
-        with self.sessions_lock:
-            active = len(self.sessions)
-            rejected = self.rejected_connections
-        backends = []
-        for server in self.servers:
-            with server.lock:
-                backends.append(
-                    {
-                        key: getattr(server, key)
-                        for key in (
-                            "id",
-                            "is_alive",
-                            "num_connections",
-                            "total_connections",
-                            "connect_failures",
-                            "stream_failures",
-                            "bytes_up",
-                            "bytes_down",
-                        )
-                    }
-                )
         return {
-            "active_sessions": active,
-            "rejected_connections": rejected,
-            "backends": backends,
-            "remaining_health_threads": sum(t.is_alive() for t in self.health_threads),
+            "active_sessions": len(self.sessions),
+            "rejected_connections": self.rejected_connections,
+            "backends": [
+                {
+                    key: getattr(server, key)
+                    for key in (
+                        "id",
+                        "is_alive",
+                        "num_connections",
+                        "total_connections",
+                        "connect_failures",
+                        "stream_failures",
+                        "bytes_up",
+                        "bytes_down",
+                    )
+                }
+                for server in self.servers
+            ],
         }
+
+
+async def serve(settings):
+    balancer = LoadBalancer(settings)
+    loop = asyncio.get_running_loop()
+    signals = (signal.SIGINT, signal.SIGTERM)
+    for sig in signals:
+        loop.add_signal_handler(sig, balancer.stop.set)
+    try:
+        await balancer.start()
+        await balancer.stop.wait()
+    finally:
+        await balancer.close()
+        for sig in signals:
+            loop.remove_signal_handler(sig)
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", type=int, nargs="?")
-    parser.add_argument("--host")
+    parser.add_argument(
+        "port", nargs="?", type=int, help="Override configured listener port"
+    )
     parser.add_argument("--config", default=str(CONFIG_FILE))
+    parser.add_argument("--host", help="Override configured listener host")
     parser.add_argument("--verbose", action="store_true")
     args = parser.parse_args()
-    logging.basicConfig(level=logging.DEBUG if args.verbose else logging.INFO)
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+    )
     try:
         settings = load_config(args.config)
         if args.port is not None:
             settings["port"] = args.port
         if args.host is not None:
             settings["host"] = args.host
-        balancer = LoadBalancer(settings)
-        for sig in (signal.SIGINT, signal.SIGTERM):
-            signal.signal(sig, lambda *_: balancer.stop.set())
-        balancer.start()
-        LOG.info(
-            "listening=%s algorithm=%s",
-            balancer.listener.getsockname(),
-            settings["algo"],
-        )
-        balancer.serve_forever()
+        asyncio.run(serve(validate_config(settings)))
     except (OSError, ValueError) as exc:
         parser.exit(1, f"load balancer: {exc}\n")
 

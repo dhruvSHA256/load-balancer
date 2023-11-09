@@ -1,97 +1,60 @@
 import argparse
-import signal
-import socket
-import threading
-import time
+import asyncio
+from backend.BackendServer import close_writer
 
 
-def handle_client(client, address, delay=0, stop=None):
+async def handle_client(reader, writer, delay=0):
     try:
-        client.settimeout(2)
-        deadline = time.monotonic() + 2
-        header = bytearray()
-        while b"\r\n\r\n" not in header:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return
-            client.settimeout(remaining)
-            chunk = client.recv(1024)
-            if not chunk:
-                return  # An empty client closes only its own connection.
-            header.extend(chunk)
-            if len(header) > 8192:
-                return
-        first = bytes(header).split(b"\r\n", 1)[0].split()
-        if len(first) != 3 or first[0] != b"GET":
-            return
-        health = first[1] == b"/health"
-        if delay and not health:
-            if (stop or threading.Event()).wait(delay):
-                return
-        body = b"up" if health else f"hello from {address[0]}:{address[1]}".encode()
-        client.sendall(
-            f"HTTP/1.1 200 OK\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
+        header = await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), 5)
+        request = header.split(b"\r\n", 1)[0].split()
+        if len(request) != 3 or request[0] != b"GET":
+            status, body = "400 Bad Request", b"expected a GET request"
+        elif request[1] == b"/health":
+            status, body = "200 OK", b"up"
+        else:
+            host, port = writer.get_extra_info("sockname")[:2]
+            status, body = "200 OK", f"hello from {host}:{port}".encode()
+            if delay:
+                await asyncio.sleep(delay)
+        writer.write(
+            f"HTTP/1.1 {status}\r\nContent-Length: {len(body)}\r\nConnection: close\r\n\r\n".encode()
             + body
         )
-    except OSError:
+        await writer.drain()
+    except (
+        OSError,
+        asyncio.TimeoutError,
+        asyncio.IncompleteReadError,
+        asyncio.LimitOverrunError,
+    ):
         pass
     finally:
-        client.close()
+        await close_writer(writer)
+
+
+async def serve(host, port, delay):
+    server = await asyncio.start_server(
+        lambda r, w: handle_client(r, w, delay), host, port
+    )
+    print(f"Listening on {server.sockets[0].getsockname()}", flush=True)
+    async with server:
+        await server.serve_forever()
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("port", type=int, nargs="?", default=5001)
+    parser.add_argument("port", nargs="?", type=int, default=5001)
     parser.add_argument("--host", default="127.0.0.1")
-    parser.add_argument("--delay", type=float, default=0)
+    parser.add_argument(
+        "--delay", type=float, default=0, help="Application response delay in seconds"
+    )
     args = parser.parse_args()
-    stop = threading.Event()
-    for sig in (signal.SIGINT, signal.SIGTERM):
-        signal.signal(sig, lambda *_: stop.set())
-    workers = {}
-    lock = threading.Lock()
-
-    def run(client, address):
-        try:
-            handle_client(client, address, args.delay, stop)
-        finally:
-            with lock:
-                workers.pop(threading.current_thread(), None)
-
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
-        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        listener.bind((args.host, args.port))
-        listener.listen(64)
-        listener.settimeout(0.1)
-        while not stop.is_set():
-            try:
-                client, _ = listener.accept()
-            except socket.timeout:
-                continue
-            with lock:
-                if len(workers) >= 64:
-                    client.close()
-                    continue
-                thread = threading.Thread(
-                    target=run, args=(client, listener.getsockname()), daemon=True
-                )
-                workers[thread] = client
-                try:
-                    thread.start()
-                except BaseException:
-                    workers.pop(thread)
-                    client.close()
-                    raise
-    with lock:
-        remaining = list(workers.items())
-    for _, client in remaining:
-        try:
-            client.shutdown(socket.SHUT_RDWR)
-        except OSError:
-            pass
-    deadline = time.monotonic() + 2.1
-    for thread, _ in remaining:
-        thread.join(max(0, deadline - time.monotonic()))
+    if not 0 <= args.port <= 65535 or not 0 <= args.delay < float("inf"):
+        parser.error("port must be 0..65535 and delay must be finite and nonnegative")
+    try:
+        asyncio.run(serve(args.host, args.port, args.delay))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == "__main__":
